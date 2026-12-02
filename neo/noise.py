@@ -66,6 +66,11 @@ it, and the point-symmetric part of the prediction cancels out of what the discr
 [NOISE] photon_gain = g (stored units, default 0) adds an independent
 template-shaped noise term of variance g * max(clean, 0), the photon noise of the predicted
 sources (with either source).
+
+[NOISE] source = learned: the noise is the generator's own last layer (neo/models/noise_head.py),
+trained by the discriminator; nothing is taken from the target but its sky sigma. The NoiseModel
+then only carries the run's scale, the target sigma and the template the layer starts from:
+attach(generator) hands add_noise to the layer, in training and in every tool alike.
 """
 
 import math
@@ -297,8 +302,10 @@ class NoiseModel:
                  source="template", photon_gain=0.0, dilate=6, feather=3.0, background=64.0):
         if vgg_on not in ("noisy", "clean"):
             raise ValueError(f"[NOISE] vgg_on must be noisy or clean, not {vgg_on!r}")
-        if source not in ("template", "transplant", "sky"):
-            raise ValueError(f"[NOISE] source must be template, transplant or sky, not {source!r}")
+        if source not in ("template", "transplant", "sky", "learned"):
+            raise ValueError(
+                f"[NOISE] source must be template, transplant, sky or learned, not {source!r}"
+            )
         self.template = template
         self.device = device
         self.vgg_on = vgg_on
@@ -311,6 +318,7 @@ class NoiseModel:
         self.transplant_fraction = float("nan")  # share of the last fake's noise variance that was real
         self.sigma_default = template["sigma_median"] if sigma_default is None else sigma_default
         self.n_fallbacks = 0  # targets whose sky sigma could not be measured (target_sigma)
+        self.head = None  # the generator's noise layer (source = learned), set by attach()
         kernel = torch.as_tensor(shaping_kernel(template), dtype=torch.float32)
         self.kernel = kernel.view(1, 1, *kernel.shape).to(device)
 
@@ -361,6 +369,17 @@ class NoiseModel:
             feather=section.getfloat("feather", fallback=3.0),
             background=section.getfloat("background", fallback=64.0),
         )
+
+    def attach(self, generator) -> None:
+        """Let the generator's noise layer make the noise (source = learned). A learned run whose
+        generator has no layer, or a layer on a run that is not learned, is a mix-up of configs."""
+        head = getattr(generator, "noise_head", None)
+        if (head is None) != (self.source != "learned"):
+            raise ValueError(
+                f"[NOISE] source = {self.source}, but the generator has "
+                f"{'no' if head is None else 'a'} noise layer: build both from the run's own config"
+            )
+        self.head = head
 
     def to_linear(self, x: torch.Tensor) -> torch.Tensor:
         """Training log space -> stored linear units, on the run's scale (floored or the paper's)."""
@@ -473,7 +492,17 @@ class NoiseModel:
         seg) it is the target's own sky noise instead (real_sky, transplant). photon_gain > 0 adds an
         independent template-shaped term of variance photon_gain * max(clean, 0): the photon noise
         of the predicted sources, which sky noise lacks. Differentiable with respect to s: the
-        noise never carries a gradient."""
+        noise never carries a gradient.
+
+        source = learned: the generator's noise layer makes all of it (attach); the target is not
+        used, and the layer's own parameters do carry a gradient."""
+        if self.source == "learned":
+            if self.head is None:
+                raise RuntimeError(
+                    "[NOISE] source = learned: attach the generator first (NoiseModel.attach)"
+                )
+            self.transplant_fraction = 0.0
+            return self.head(s_log, sigma)
         linear = self.to_linear(s_log)
         n = self.sample(s_log.shape, sigma).to(s_log.dtype)
         if self.source == "transplant" and real_log is not None:

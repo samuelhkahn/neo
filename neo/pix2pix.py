@@ -48,7 +48,11 @@ class Pix2Pix:
         consistency: neo.consistency.ConsistencyLoss ([CONSISTENCY] in the config), or None.
         noise: neo.noise.NoiseModel ([NOISE] in the config), or None. With it the generator
             predicts a clean image: the discriminator (and VGG, if noise.vgg_on == "noisy") see
-            it with HST-like noise added, the L1 terms see it clean.
+            it with HST-like noise added, the L1 terms see it clean. With [NOISE] source = learned
+            the noise is the generator's own layer (generator.noise_head): the adversarial term
+            trains it, through an optimizer of its own (noise_opt, the generator's settings unless
+            head_lr is given), so that a run can start from a checkpoint without the layer.
+        head_lr: learning rate of the noise layer (default: learning_rate).
         recon_pool: k > 1 computes the whole-image L1 term on k x k block averages of both
             images ([RECON] pool; the segmap L1 stays at full resolution). 1 = the paper's L1.
         diagnostics: log, per step, the painted sky-noise fraction and the two halves of the
@@ -63,7 +67,7 @@ class Pix2Pix:
                  lambda_adv=5, display_step=25,
                  pretrained_generator="", pretrained_discriminator="", generator=None,
                  consistency=None, noise=None, recon_pool=1, diagnostics=False,
-                 discriminator=None, blank_sky=None):
+                 discriminator=None, blank_sky=None, head_lr=None):
 
         super().__init__()
 
@@ -111,8 +115,22 @@ class Pix2Pix:
         self.recon_criterion_l1 = nn.L1Loss()
         self.vgg_criterion = VGGLoss(self.device, weights=vgg_loss_weights)
 
-        # Optimizers
-        self.gen_opt = torch.optim.Adam(self.gen.parameters(), lr=self.lr)
+        # Optimizers. The noise layer of a [NOISE] source = learned generator has its own (the
+        # same Adam): the generator's optimizer then holds exactly the parameters it holds in a
+        # run without the layer, whose checkpoint it can therefore take over.
+        self.head = getattr(self.gen, "noise_head", None)
+        if noise is not None:
+            noise.attach(self.gen)
+        elif self.head is not None:
+            raise ValueError("a generator with a noise layer needs [NOISE]")
+        body = [p for name, p in self.gen.named_parameters() if not name.startswith("noise_head.")]
+        self.gen_opt = torch.optim.Adam(body, lr=self.lr)
+        self.noise_opt = None
+        if self.head is not None:
+            learned = [p for p in self.head.parameters() if p.requires_grad]
+            if learned:
+                rate = self.lr if head_lr is None else head_lr
+                self.noise_opt = torch.optim.Adam(learned, lr=rate)
         self.disc_opt = torch.optim.Adam(self.patch_gan.parameters(), lr=self.disc_lr)
 
         self.hr_transforms = transforms.Compose([
@@ -178,7 +196,15 @@ class Pix2Pix:
             disc_input = noisy
             if self.noise.vgg_on == "noisy":
                 vgg_input = noisy
+                if self.head is not None:
+                    # the noise layer learns from the discriminator alone: VGG gets the same draw
+                    # through the layer's detached parameters (neo/models/noise_head.py)
+                    vgg_input = self.head(
+                        fake_images, sigma, white=self.head.last_white, frozen=True
+                    )
             extras["noise_sigma"] = sigma.median().detach()
+            if self.head is not None:
+                extras.update(self.head.stats())
             if self.diagnostics:
                 # what the discriminator is shown: must sit near 1 (the fake has its target's noise)
                 extras["noisy_sky_fraction"] = self.sky_noise_fraction(
@@ -253,7 +279,8 @@ class Pix2Pix:
         if self.noise is not None:
             seg = CenterCrop(600)(seg_map_real)
             sigma = self.noise.target_sigma(real_images, seg)
-            fake_images = self.noise.add_noise(fake_images, sigma, real_images, seg)
+            with torch.no_grad():  # no parameter of the generator, its noise layer included
+                fake_images = self.noise.add_noise(fake_images, sigma, real_images, seg)
 
         fake_logits = self.patch_gan(fake_images, hsc_hr)
         real_logits = self.patch_gan(real_images, hsc_hr)
@@ -296,8 +323,12 @@ class Pix2Pix:
         elif optimizer == "generator":
             losses = self._gen_step(real, condition, hsc_hr, seg_map_real)
             self.gen_opt.zero_grad()
+            if self.noise_opt is not None:
+                self.noise_opt.zero_grad()
             losses[0].backward()
             self.gen_opt.step()
+            if self.noise_opt is not None:
+                self.noise_opt.step()
             return losses
 
     @torch.no_grad()

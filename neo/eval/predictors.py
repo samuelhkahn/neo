@@ -8,7 +8,8 @@ GAN generators use only `lr`; conditional samplers (e.g. diffusion) use `cond`.
 
 A model trained with [NOISE] (neo/noise.py) predicts a clean image, which is the output by
 default; noise="hst" adds an HST-like noise realisation at the config's default sky sigma (for
-visual and realism comparisons with the noisy targets).
+visual and realism comparisons with the noisy targets): template noise, or for a run with
+[NOISE] source = learned the output of the generator's own noise layer.
 """
 
 import torch
@@ -44,6 +45,8 @@ def gan_predictor(config, checkpoint, device, mode: str = "eval", noise: str = "
     gen.to(device)
     gen.train(mode == "train")
     model = noise_model(config, noise, device)
+    if model is not None:
+        model.attach(gen)  # [NOISE] source = learned: the generator's own noise layer makes it
 
     @torch.no_grad()
     def predict(lr, cond):

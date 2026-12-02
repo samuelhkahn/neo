@@ -305,6 +305,8 @@ def main(argv=None):
         out.mkdir(parents=True, exist_ok=True)
         gen = make_generator(config).to(device)
         disc = make_discriminator(config).to(device)
+        if noise is not None:
+            noise.attach(gen)  # [NOISE] source = learned: this checkpoint's own noise layer
         step = -1
         if not args.random_weights:
             state = load_state(Path(path), config)  # refuses another generator / norm / floors

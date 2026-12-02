@@ -540,6 +540,7 @@ def main(argv=None):
     floors.unsupported_with(floors.floors(config), config)
     if NoiseModel.enabled(config):
         noise = NoiseModel.from_config(config, device, measure=False)
+        noise.attach(gen)  # [NOISE] source = learned: the generator's noise layer makes the noise
     identifier = config.get("IDENTIFIER", "identifier", fallback="").strip('"')
 
     experiment = None

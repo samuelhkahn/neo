@@ -35,6 +35,9 @@ from neo.models.registry import generator_name, make_discriminator, make_generat
 from neo.noise import NoiseModel
 from neo.pix2pix import Pix2Pix
 
+# diagnostics.csv columns of a run with the learned noise layer (neo/models/noise_head.py stats)
+HEAD_COLUMNS = ("head_scale", "head_gain", "head_lag1", "head_lag1_diag", "head_lag2")
+
 
 def save_checkpoint(path, pix2pix, step, model_name, sky_floors=None):
     """Write model + optimizer state crash-safely (neo/checkpoint.py): never a truncated file."""
@@ -54,11 +57,35 @@ def save_checkpoint(path, pix2pix, step, model_name, sky_floors=None):
         "gen_opt": pix2pix.gen_opt.state_dict(),
         "disc_opt": pix2pix.disc_opt.state_dict(),
     }
+    # [NOISE] source = learned: the noise layer's weights are in "gen", its optimizer is its own
+    noise_opt = getattr(pix2pix, "noise_opt", None)
+    if noise_opt is not None:
+        state["noise_opt"] = noise_opt.state_dict()
     checkpoint.save(state, path)
 
 
-def load_checkpoint(state, pix2pix):
-    pix2pix.gen.load_state_dict(state["gen"])
+def load_checkpoint(state, pix2pix, from_other_run=False):
+    """Weights, optimizers and the step count of a checkpoint.
+
+    A run with the learned noise layer ([NOISE] source = learned) may start from a checkpoint of a
+    run without it ([CHECKPOINT] init_from, from_other_run): everything else is taken over, the
+    layer keeps the state it was built with and its optimizer starts fresh. Its own checkpoints
+    hold the layer, and resuming from one without it is refused like any other mismatch."""
+    head_keys = {k for k in pix2pix.gen.state_dict() if k.startswith("noise_head.")}
+    if head_keys and from_other_run and not any(k.startswith("noise_head.") for k in state["gen"]):
+        result = pix2pix.gen.load_state_dict(state["gen"], strict=False)
+        if result.unexpected_keys or set(result.missing_keys) != head_keys:
+            missing = sorted(set(result.missing_keys) - head_keys)
+            raise RuntimeError(
+                f"the checkpoint does not fit the generator beyond its noise layer: missing "
+                f"{missing}, unexpected {result.unexpected_keys}"
+            )
+        print("the checkpoint has no noise layer: the layer starts from its initial state")
+    else:
+        pix2pix.gen.load_state_dict(state["gen"])
+        noise_opt = getattr(pix2pix, "noise_opt", None)
+        if noise_opt is not None and "noise_opt" in state:
+            noise_opt.load_state_dict(state["noise_opt"])
     pix2pix.patch_gan.load_state_dict(state["patch_gan"])
     pix2pix.gen_opt.load_state_dict(state["gen_opt"])
     pix2pix.disc_opt.load_state_dict(state["disc_opt"])
@@ -81,6 +108,11 @@ def extra_metrics(extras, val):
         "logit_fake": f"Discriminator {val}Mean Logit (fake)",
         "blank_loss": f"Blank Sky {val}Penalty",
         "blank_px": f"Blank Sky {val}Pixels Charged (per image)",
+        "head_scale": f"Noise Layer {val}Scale (on the target's sky sigma)",
+        "head_gain": f"Noise Layer {val}Photon Gain",
+        "head_lag1": f"Noise Layer {val}Lag-1 Correlation",
+        "head_lag1_diag": f"Noise Layer {val}Lag-1 Correlation (diagonal)",
+        "head_lag2": f"Noise Layer {val}Lag-2 Correlation",
     }
     return {names[key]: value.item() for key, value in extras.items()}
 
@@ -276,7 +308,24 @@ def main():
         discriminator=None if norm == "batch" else make_discriminator(config),
         consistency=consistency, noise=noise, recon_pool=recon_pool, diagnostics=diagnostics,
         blank_sky=blank_sky,
+        head_lr=config.getfloat("NOISE", "head_lr", fallback=None) if noise is not None else None,
     )
+    # [NOISE] source = learned: the generator's noise layer starts from the run's measured noise
+    # template (its power spectrum and its files' sky sigmas) unless head_init = white; a
+    # checkpoint that holds the layer replaces this below
+    if pix2pix.head is not None:
+        head_init = config.get("NOISE", "head_init", fallback="template")
+        if head_init not in ("template", "white"):
+            raise SystemExit(f"[NOISE] head_init must be template or white, not {head_init!r}")
+        if head_init == "template":
+            pix2pix.head.init_from_template(noise.template)
+        experiment.log_parameter("noise_head_init", head_init)
+        experiment.log_parameter("noise_head_grid", pix2pix.head.grid)
+        experiment.log_parameter("noise_head_lr", pix2pix.noise_opt.param_groups[0]["lr"]
+                                 if pix2pix.noise_opt is not None else 0.0)
+        n_head = sum(p.numel() for p in pix2pix.head.parameters() if p.requires_grad)
+        print(f"noise layer: kernel {pix2pix.head.size} px, start {head_init}, "
+              f"{n_head} parameters trained")
     n_params = sum(p.numel() for p in pix2pix.gen.parameters())
     print(f"generator: {gen_name} ({n_params / 1e6:.1f} M parameters)")
     experiment.log_parameter("generator_params", n_params)
@@ -294,7 +343,9 @@ def main():
         diag_file = open(diag_path, "a", buffering=1 << 16)
         if diag_new:
             diag_file.write("step,adversarial,l1,vgg,segmap_l1,discriminator,d_real,d_fake,"
-                            "logit_real,logit_fake,sky_noise_fraction,noisy_sky_fraction\n")
+                            "logit_real,logit_fake,sky_noise_fraction,noisy_sky_fraction"
+                            + ("," + ",".join(HEAD_COLUMNS) if pix2pix.head is not None else "")
+                            + "\n")
     cur_step = 0
     latest = ckpt_dir / "latest.pt"
     # [CHECKPOINT] init_from = <a checkpoint of another run>: where this run starts while its own
@@ -304,7 +355,7 @@ def main():
     init_from = os.path.expandvars(config.get("CHECKPOINT", "init_from", fallback="")).strip()
     path, state, from_other_run = checkpoint.load_start(ckpt_dir, args.resume, init_from, device)
     if state is not None:
-        cur_step = load_checkpoint(state, pix2pix)
+        cur_step = load_checkpoint(state, pix2pix, from_other_run)
         print(f"resumed from {path} at step {cur_step}")
     experiment.log_parameter("start_step", cur_step)
     experiment.log_parameter("init_from", str(path) if from_other_run else "")
@@ -359,6 +410,8 @@ def main():
                           *(float(d.get(k, float("nan"))) for k in ("d_real", "d_fake", "logit_real", "logit_fake")),
                           float(losses[5].get("sky_noise_fraction", float("nan"))),
                           float(losses[5].get("noisy_sky_fraction", float("nan")))]
+                if pix2pix.head is not None:
+                    values += [float(losses[5].get(k, float("nan"))) for k in HEAD_COLUMNS]
                 diag_file.write(f"{cur_step}," + ",".join(f"{x:.6g}" for x in values) + "\n")
             # a non-finite loss has already been backpropagated into the weights: stop before a
             # checkpoint records them, so retry.sh / --resume restart from the last finite one
@@ -426,10 +479,11 @@ def main():
                         sigma_val = pix2pix.noise.target_sigma(
                             crop(hr_real_val[:1]), crop(seg_map_real_val[:1])
                         )
-                        noisy_val = pix2pix.noise.add_noise(
-                            crop(fake_val_images[:1]), sigma_val,
-                            crop(hr_real_val[:1]), crop(seg_map_real_val[:1])
-                        )
+                        with torch.no_grad():  # a picture: no gradient, no depth statistics
+                            noisy_val = pix2pix.noise.add_noise(
+                                crop(fake_val_images[:1]), sigma_val,
+                                crop(hr_real_val[:1]), crop(seg_map_real_val[:1])
+                            )
                         log_figure(noisy_val[0, 0].cpu().numpy(),
                                    "600x600 Generated Val Image (SR + noise)",
                                    experiment, set_lims=True, lims=hst_lims, step=cur_step)

@@ -8,9 +8,26 @@ def generator_name(config) -> str:
     return config.get("MODEL", "generator", fallback="neo")
 
 
+def has_noise_head(config) -> bool:
+    """[NOISE] source = learned (with add_noise on): the generator makes its own noise."""
+    if not config.has_section("NOISE"):
+        return False
+    if not config.getboolean("NOISE", "add_noise", fallback=True):
+        return False
+    return config.get("NOISE", "source", fallback="template") == "learned"
+
+
 def make_generator(config):
-    """The [MODEL] generator with the [MODEL] norm (neo/models/norm.py)."""
-    return apply_norm(_generator(config), config)
+    """The [MODEL] generator with the [MODEL] norm (neo/models/norm.py) and, for [NOISE] source =
+    learned, its noise layer as `noise_head` (neo/models/noise_head.py). The forward pass returns
+    the clean image either way; the layer's parameters are part of the generator's state_dict, so
+    a strict load tells a checkpoint with the layer from one without."""
+    gen = apply_norm(_generator(config), config)
+    if has_noise_head(config):
+        from neo.models.noise_head import NoiseHead
+
+        gen.noise_head = NoiseHead.from_config(config)
+    return gen
 
 
 def make_discriminator(config):
