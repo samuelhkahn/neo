@@ -1,6 +1,7 @@
 """Build the generator named by a training config's [MODEL] section (default: the NEO U-Net)."""
 
 from neo.models.generator import Pix2PixGenerator
+from neo.models.norm import apply_norm, norm_name
 
 
 def generator_name(config) -> str:
@@ -8,6 +9,18 @@ def generator_name(config) -> str:
 
 
 def make_generator(config):
+    """The [MODEL] generator with the [MODEL] norm (neo/models/norm.py)."""
+    return apply_norm(_generator(config), config)
+
+
+def make_discriminator(config):
+    """The PatchGAN with the [MODEL] norm."""
+    from neo.models.patchgan import PatchGAN
+
+    return apply_norm(PatchGAN(2), config)
+
+
+def _generator(config):
     name = generator_name(config)
     # Ablations of the NEO U-Net (neo/models/generator_variants.py): Arm A turns on the decoder
     # ReLU the paper specifies, Arm B adds a trunk on the 128 px LR grid to Arm A
@@ -42,4 +55,11 @@ def check_generator(state, config, source="checkpoint") -> None:
         raise ValueError(
             f"{source} was trained with generator {saved!r}, but the config builds {name!r} "
             "([MODEL] generator): use the run's own config"
+        )
+    # [MODEL] norm: a checkpoint without the record was trained with batch norm
+    saved_norm = state.get("norm", "batch")
+    if saved_norm != norm_name(config):
+        raise ValueError(
+            f"{source} was trained with [MODEL] norm = {saved_norm}, but the config has "
+            f"{norm_name(config)}: use the run's own config"
         )

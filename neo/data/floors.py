@@ -92,12 +92,13 @@ def check(state, config, source="checkpoint") -> None:
 
 
 def unsupported_with(values: dict, config) -> None:
-    """The [CONSISTENCY] and [NOISE] arms convert log space to flux assuming floors of 0."""
+    """The [CONSISTENCY] arm converts log space to flux assuming floors of 0 ([NOISE] follows the
+    run's floors: neo.noise.NoiseModel.to_linear / to_log)."""
     if not any_floor(values):
         return
-    for section in ("CONSISTENCY", "NOISE"):
+    for section in ("CONSISTENCY",):
         if config.has_section(section):
             raise ValueError(
-                f"[DATASET] sky floors are not supported with [{section}] (neo/consistency.py and "
-                "neo/noise.py map log space to flux with the paper's zero floor)"
+                f"[DATASET] sky floors are not supported with [{section}] (neo/consistency.py "
+                "maps log space to flux with the paper's zero floor)"
             )

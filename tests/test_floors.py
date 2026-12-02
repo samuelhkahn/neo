@@ -212,13 +212,16 @@ def test_checkpoints_record_their_floors_and_evaluation_refuses_other_floors(tmp
     build_predictor(floor_config, tmp_path / "floor.pt", "cpu")
 
 
-def test_floors_refuse_the_arms_that_assume_a_zero_floor():
-    for section in ("CONSISTENCY", "NOISE"):
-        config = config_with(HR_FLOOR, LR_FLOOR)
-        config[section] = {}
-        with pytest.raises(ValueError, match=section):
-            floors.unsupported_with(floors.floors(config), config)
-        floors.unsupported_with(floors.floors(configparser.ConfigParser()), config)
+def test_floors_refuse_the_arm_that_assumes_a_zero_floor():
+    config = config_with(HR_FLOOR, LR_FLOOR)
+    config["CONSISTENCY"] = {}
+    with pytest.raises(ValueError, match="CONSISTENCY"):
+        floors.unsupported_with(floors.floors(config), config)
+    floors.unsupported_with(floors.floors(configparser.ConfigParser()), config)
+    # [NOISE] follows the run's floors (neo.noise.NoiseModel.to_linear / to_log)
+    config = config_with(HR_FLOOR, LR_FLOOR)
+    config["NOISE"] = {}
+    floors.unsupported_with(floors.floors(config), config)
 
 
 def read_config(path):

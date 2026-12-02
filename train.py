@@ -29,7 +29,8 @@ from neo.data import floors
 from neo.data.augment import dataset_classes, hsc_hr_8bit_mode
 from neo.data.collate_fn import collate_fn
 from neo.log_figure import log_figure
-from neo.models.registry import generator_name, make_generator
+from neo.models.norm import norm_name
+from neo.models.registry import generator_name, make_discriminator, make_generator
 from neo.noise import NoiseModel
 from neo.pix2pix import Pix2Pix
 
@@ -42,6 +43,8 @@ def save_checkpoint(path, pix2pix, step, model_name, sky_floors=None):
         # the [MODEL] generator (set by main): neo and neo_relu checkpoints have the same keys, so
         # only this tells them apart (neo/models/registry.py check_generator)
         "generator": pix2pix.generator_name,
+        # [MODEL] norm (neo/models/norm.py): batch, or instance = per-image statistics
+        "norm": getattr(pix2pix, "norm_name", "batch"),
         # [DATASET] hr_floor / lr_floor: the clip the model's log space is anchored to
         # (neo/data/floors.py); evaluation refuses a config with other floors
         **(sky_floors or {}),
@@ -67,6 +70,14 @@ def extra_metrics(extras, val):
         "flux_loss": f"Flux Consistency {val}Loss",
         "flux_ratio": f"Flux Consistency {val}Ratio",
         "noise_sigma": f"Noise Sigma {val}(batch median)",
+        "l1_full": f"L1 {val}Reconstruction Loss (full resolution)",
+        "sky_noise_fraction": f"Sky Noise {val}Fraction (SR / HST)",
+        "noisy_sky_fraction": f"Sky Noise {val}Fraction (SR + noise / HST)",
+        "noise_real_share": f"Noise {val}Share From Real Sky",
+        "d_real": f"Discriminator {val}Loss (real half)",
+        "d_fake": f"Discriminator {val}Loss (fake half)",
+        "logit_real": f"Discriminator {val}Mean Logit (real)",
+        "logit_fake": f"Discriminator {val}Mean Logit (fake)",
     }
     return {names[key]: value.item() for key, value in extras.items()}
 
@@ -226,10 +237,22 @@ def main():
         noise = NoiseModel.from_config(config, device)
         experiment.log_parameter("noise_sigma_default", noise.sigma_default)
         experiment.log_parameter("noise_vgg_on", noise.vgg_on)
+        experiment.log_parameter("noise_source", noise.source)
+        experiment.log_parameter("noise_photon_gain", noise.photon_gain)
+        experiment.log_parameter("noise_dilate", noise.dilate)
+        experiment.log_parameter("noise_background", noise.background)
+    # [RECON] pool = k: whole-image L1 on k x k block averages; [LOGGING] diagnostics = true: the
+    # painted sky-noise fraction and the real / fake halves of the discriminator loss, per step
+    recon_pool = config.getint("RECON", "pool", fallback=1)
+    diagnostics = config.getboolean("LOGGING", "diagnostics", fallback=False)
+    experiment.log_parameter("recon_pool", recon_pool)
+    experiment.log_parameter("diagnostics", diagnostics)
 
     # Initialize model; [MODEL] generator swaps in a different generator (default: the NEO U-Net)
     gen_name = generator_name(config)
+    norm = norm_name(config)  # [MODEL] norm: batch (the paper's) or instance (per image)
     experiment.log_parameter("generator", gen_name)
+    experiment.log_parameter("norm", norm)
     pix2pix = Pix2Pix(
         in_channels=1, out_channels=1, device=device,
         learning_rate=lr, disc_learning_rate=disc_lr,
@@ -238,8 +261,9 @@ def main():
         lambda_adv=lambda_adv,
         display_step=display_step, pretrained_generator=pretrained_generator,
         pretrained_discriminator=pretrained_discriminator,
-        generator=None if gen_name == "neo" else make_generator(config),
-        consistency=consistency, noise=noise,
+        generator=None if (gen_name, norm) == ("neo", "batch") else make_generator(config),
+        discriminator=None if norm == "batch" else make_discriminator(config),
+        consistency=consistency, noise=noise, recon_pool=recon_pool, diagnostics=diagnostics,
     )
     n_params = sum(p.numel() for p in pix2pix.gen.parameters())
     print(f"generator: {gen_name} ({n_params / 1e6:.1f} M parameters)")
@@ -247,6 +271,18 @@ def main():
 
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     pix2pix.generator_name = gen_name  # recorded in every checkpoint (save_checkpoint)
+    pix2pix.norm_name = norm
+    # [LOGGING] diagnostics: every training step also goes to <ckpt_dir>/diagnostics.csv, because
+    # Comet keeps 15,000 points per curve and experiment (1 step in 14 of a 24-hour job), too few
+    # to order events inside a 10-30 step switch. Appended to on resume (steps may repeat).
+    diag_file = None
+    if diagnostics:
+        diag_path = ckpt_dir / "diagnostics.csv"
+        diag_new = not diag_path.exists()
+        diag_file = open(diag_path, "a", buffering=1 << 16)
+        if diag_new:
+            diag_file.write("step,adversarial,l1,vgg,segmap_l1,discriminator,d_real,d_fake,"
+                            "logit_real,logit_fake,sky_noise_fraction,noisy_sky_fraction\n")
     cur_step = 0
     latest = ckpt_dir / "latest.pt"
     if args.resume:
@@ -298,7 +334,15 @@ def main():
                 "L1 Segmap/L1 Recon Ratio": segmap_loss / recon_loss,
                 "Adversarial Loss": adv_loss,
                 **extra_metrics(losses[5], ""),
+                **extra_metrics(pix2pix.last_disc, ""),
             }, step=cur_step)
+            if diag_file is not None:
+                d = pix2pix.last_disc
+                values = [adv_loss, recon_loss, vgg_loss, segmap_loss, disc_loss,
+                          *(float(d.get(k, float("nan"))) for k in ("d_real", "d_fake", "logit_real", "logit_fake")),
+                          float(losses[5].get("sky_noise_fraction", float("nan"))),
+                          float(losses[5].get("noisy_sky_fraction", float("nan")))]
+                diag_file.write(f"{cur_step}," + ",".join(f"{x:.6g}" for x in values) + "\n")
             # a non-finite loss has already been backpropagated into the weights: stop before a
             # checkpoint records them, so retry.sh / --resume restart from the last finite one
             if not (math.isfinite(gen_loss) and math.isfinite(disc_loss)):
@@ -365,7 +409,10 @@ def main():
                         sigma_val = pix2pix.noise.target_sigma(
                             crop(hr_real_val[:1]), crop(seg_map_real_val[:1])
                         )
-                        noisy_val = pix2pix.noise.add_noise(crop(fake_val_images[:1]), sigma_val)
+                        noisy_val = pix2pix.noise.add_noise(
+                            crop(fake_val_images[:1]), sigma_val,
+                            crop(hr_real_val[:1]), crop(seg_map_real_val[:1])
+                        )
                         log_figure(noisy_val[0, 0].cpu().numpy(),
                                    "600x600 Generated Val Image (SR + noise)",
                                    experiment, set_lims=True, lims=hst_lims, step=cur_step)
@@ -383,6 +430,7 @@ def main():
                     "L1 Val Segmap/L1 Recon Ratio": segmap_val_loss / recon_val_loss,
                     "Adversarial Val Loss": adv_val_loss,
                     **extra_metrics(val_losses[5], "Val "),
+                    **extra_metrics(pix2pix.last_disc, "Val "),
                 }, step=cur_step)
                 if records_activations:
                     # per block, the fraction of its batch-norm output <= 0, measured before dropout
@@ -398,10 +446,14 @@ def main():
                                 sky_floors)
             if cur_step % latest_every == 0:
                 save_checkpoint(latest, pix2pix, cur_step, model_name, sky_floors)
+                if diag_file is not None:
+                    diag_file.flush()
             if cur_step >= total_steps:
                 break
 
     save_checkpoint(latest, pix2pix, cur_step, model_name, sky_floors)
+    if diag_file is not None:
+        diag_file.close()
     # Whole-model files for the inference snippet in the README
     torch.save(pix2pix.gen, ckpt_dir / f'gen_pix2pixsr_{model_name}_final.pt')
     torch.save(pix2pix.patch_gan, ckpt_dir / f'patchgan_pix2pixsr_{model_name}_final.pt')

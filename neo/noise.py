@@ -32,6 +32,40 @@ Noise model, in the pairs' stored linear HR units (neo.eval.postprocess.njy_per_
   add_noise  to_linear(s) + n, clipped at 0 as the dataset clips HST, back to log space;
              differentiable with respect to s (the clip has zero gradient where it acts, as the
              target's clipped pixels carry no information either).
+
+Sky floors ([DATASET] hr_floor < 0, neo/data/floors.py): the log space is the signed ds9 scale, so
+the model maps through floors.unscale / floors.scale and clips the noisy fake at the floor, as the
+dataset clips the target. The target is then not clipped at 0, and its sky sigma is read from the
+negative half of the sky pixels (negative_sky_sigma), which undetected sources do not reach.
+
+[NOISE] source = transplant (training only): instead of template noise, the fake gets its own
+target's noise. residual = HST target - clean prediction (detached), in linear units, rotated by
+180 degrees about the crop centre (an autocorrelation is point-symmetric, so every second-order
+statistic of the sky is kept exactly, whatever the drizzle pattern; the rotation breaks the
+pixel-by-pixel pairing with the target). Pixels whose rotated position lies within `dilate` px of a
+target source would carry that source's residual: there the noise is blended to template noise at
+the target's sky sigma, with weights w and 1 - w on the variances (w = the eroded, Gaussian-
+feathered rotated sky mask), so there is no sharp seam. The fake's sky then has the target's own
+depth, correlation and faint-source tail by construction; no template or sigma enters outside
+the blended regions.
+
+[NOISE] source = sky (training only; the one to use): the noise does not depend on the generator.
+field = (HST target - its local sky background) on the pixels more than `dilate` px from a target
+source, in linear units; the background is the Gaussian-weighted mean of those sky pixels
+(`background` px), so halos and gradients stay out of the noise. The fake gets that field rotated
+by 180 degrees, so its noise is real HST sky of the target's own depth, unpaired with the target.
+Where the rotated position lies near a source the field has a hole: it is filled from the same
+field shifted by half the image (rows, then columns, each an exact copy of the sky statistics
+with one straight seam), blended on the variances over about 2 x `feather` px, and only where all
+three are holes by template noise. The discriminator then sees exactly the generator's output
+plus real noise: every error of the generator appears once, at its own position, with its
+gradient. (With transplant the fake is clean + rot180(target - clean): an error of the generator
+also appears with its sign reversed at the opposite position, where the gradient cannot correct
+it, and the point-symmetric part of the prediction cancels out of what the discriminator sees.)
+
+[NOISE] photon_gain = g (stored units, default 0) adds an independent
+template-shaped noise term of variance g * max(clean, 0), the photon noise of the predicted
+sources (with either source).
 """
 
 import math
@@ -44,6 +78,7 @@ import torch.nn.functional as F
 from astropy.io import fits
 from scipy.ndimage import binary_dilation
 
+from neo.data import floors as _floors
 from neo.eval.postprocess import HR_SIZE, LOG_SCALE_A, LOG_SCALE_OFFSET, center_crop
 
 LN_A1 = math.log(LOG_SCALE_A + 1)
@@ -215,6 +250,36 @@ def clipped_sky_sigma(linear: torch.Tensor, sky: torch.Tensor, min_clipped=0.02)
     return torch.stack(values)
 
 
+def negative_sky_sigma(linear: torch.Tensor, sky: torch.Tensor) -> torch.Tensor:
+    """Per-image sky sigma (B,) of unclipped images (sky floors) from the sky pixels below their
+    median: median(median - x) / 0.6745. Undetected sources and source wings only reach the
+    positive half, so this does not grow with them (on local COSMOS-Web tiles the full standard
+    deviation is 3% above it). nan for an image without sky pixels, as clipped_sky_sigma."""
+    values = []
+    for v, m in zip(linear, sky, strict=True):
+        pix = v[m]
+        if pix.numel() < 16:
+            values.append(torch.full((), float("nan"), device=v.device, dtype=v.dtype))
+            continue
+        med = pix.median()
+        low = pix[pix < med]
+        if low.numel() == 0:
+            values.append(torch.full((), float("nan"), device=v.device, dtype=v.dtype))
+            continue
+        values.append((med - low).median() / 0.6745)
+    return torch.stack(values)
+
+
+def gaussian_blur(x: torch.Tensor, sigma: float) -> torch.Tensor:
+    """Separable Gaussian blur of a (B, 1, H, W) tensor, replicate padding."""
+    r = max(1, int(math.ceil(3 * sigma)))
+    t = torch.arange(-r, r + 1, dtype=x.dtype, device=x.device)
+    k = torch.exp(-0.5 * (t / sigma) ** 2)
+    k = k / k.sum()
+    x = F.conv2d(F.pad(x, (0, 0, r, r), mode="replicate"), k.view(1, 1, -1, 1))
+    return F.conv2d(F.pad(x, (r, r, 0, 0), mode="replicate"), k.view(1, 1, 1, -1))
+
+
 # ---------------------------------------------------------------------------------------------
 
 
@@ -228,12 +293,22 @@ class NoiseModel:
         vgg_on: "noisy" (the VGG loss compares s + n with HST, like the discriminator) or "clean".
     """
 
-    def __init__(self, template: dict, device, sigma_default=None, vgg_on="noisy"):
+    def __init__(self, template: dict, device, sigma_default=None, vgg_on="noisy", hr_floor=0.0,
+                 source="template", photon_gain=0.0, dilate=6, feather=3.0, background=64.0):
         if vgg_on not in ("noisy", "clean"):
             raise ValueError(f"[NOISE] vgg_on must be noisy or clean, not {vgg_on!r}")
+        if source not in ("template", "transplant", "sky"):
+            raise ValueError(f"[NOISE] source must be template, transplant or sky, not {source!r}")
         self.template = template
         self.device = device
         self.vgg_on = vgg_on
+        self.hr_floor = float(hr_floor)  # [DATASET] hr_floor: 0 = the paper's clip at zero
+        self.source = source
+        self.photon_gain = float(photon_gain)
+        self.dilate = int(dilate)
+        self.feather = float(feather)
+        self.background = float(background)  # px: Gaussian scale of the local sky mean (sky)
+        self.transplant_fraction = float("nan")  # share of the last fake's noise variance that was real
         self.sigma_default = template["sigma_median"] if sigma_default is None else sigma_default
         self.n_fallbacks = 0  # targets whose sky sigma could not be measured (target_sigma)
         kernel = torch.as_tensor(shaping_kernel(template), dtype=torch.float32)
@@ -274,7 +349,28 @@ class NoiseModel:
                 save_template(cache, template)
                 print(f"noise template written to {cache}")
         sigma = section.getfloat("sigma", fallback=None)
-        return cls(template, device, sigma, section.get("vgg_on", fallback="noisy"))
+        return cls(
+            template,
+            device,
+            sigma,
+            section.get("vgg_on", fallback="noisy"),
+            hr_floor=_floors.floors(config)["hr_floor"],
+            source=section.get("source", fallback="template"),
+            photon_gain=section.getfloat("photon_gain", fallback=0.0),
+            dilate=section.getint("dilate", fallback=6),
+            feather=section.getfloat("feather", fallback=3.0),
+            background=section.getfloat("background", fallback=64.0),
+        )
+
+    def to_linear(self, x: torch.Tensor) -> torch.Tensor:
+        """Training log space -> stored linear units, on the run's scale (floored or the paper's)."""
+        return _floors.unscale(x, self.hr_floor) if self.hr_floor else to_linear(x)
+
+    def to_log(self, v: torch.Tensor) -> torch.Tensor:
+        """Stored linear units -> training log space, clipped below as the dataset clips HST."""
+        if self.hr_floor:
+            return _floors.scale(v.clamp(min=self.hr_floor), self.hr_floor)
+        return to_log(v.clamp(min=0))
 
     @staticmethod
     def enabled(config) -> bool:
@@ -290,7 +386,10 @@ class NoiseModel:
         crop, say) gets the batch's median sigma, or sigma_default when it is alone: a nan would
         turn its whole fake, then every weight, to nan without stopping the run.
         """
-        sigma = clipped_sky_sigma(to_linear(real_log), seg <= 0)
+        if self.hr_floor:
+            sigma = negative_sky_sigma(self.to_linear(real_log), seg <= 0)
+        else:
+            sigma = clipped_sky_sigma(to_linear(real_log), seg <= 0)
         finite = torch.isfinite(sigma)
         if not finite.all():
             missing = int((~finite).sum())
@@ -318,7 +417,70 @@ class NoiseModel:
             sigma = sigma.to(shaped.dtype).view(-1, *([1] * (shaped.ndim - 1)))
         return shaped * sigma
 
-    def add_noise(self, s_log: torch.Tensor, sigma) -> torch.Tensor:
-        """to_linear(s) + n, clipped at 0 as the dataset clips HST, back in log space."""
-        noisy = to_linear(s_log) + self.sample(s_log.shape, sigma).to(s_log.dtype)
-        return to_log(noisy.clamp(min=0))
+    def transplant(self, clean: torch.Tensor, real: torch.Tensor, seg: torch.Tensor,
+                   fallback: torch.Tensor) -> torch.Tensor:
+        """The target's own noise for its fake (module docstring), all (B, 1, H, W) in linear units:
+        rot180(real - clean), blended to `fallback` (template noise) where the rotated position
+        lies within `dilate` px of a target source."""
+        d, f = self.dilate, max(1, int(round(2 * self.feather)))
+        src = (seg > 0).to(clean.dtype)
+        near = F.max_pool2d(src, 2 * d + 1, stride=1, padding=d) > 0  # within d px of a source
+        wide = F.max_pool2d(src, 2 * (d + f) + 1, stride=1, padding=d + f) > 0
+        w = gaussian_blur((~wide).to(clean.dtype), self.feather).clamp(0, 1) * (~near).to(clean.dtype)
+        resid = (real - clean.detach()) * (~near).to(clean.dtype)
+        w, resid = torch.rot90(w, 2, (2, 3)), torch.rot90(resid, 2, (2, 3))
+        self.transplant_fraction = float(w.mean())
+        return torch.sqrt(w) * resid + torch.sqrt(1 - w) * fallback
+
+    def sky_field(self, real: torch.Tensor, seg: torch.Tensor):
+        """(field, weight) of a target, both (B, 1, H, W): field = target - local sky background on
+        the pixels more than `dilate` px from a source (0 elsewhere), linear units; weight = 1 where
+        the field is usable, 0 within `dilate` px of a source, feathered in between."""
+        d, f = self.dilate, max(1, int(round(2 * self.feather)))
+        src = (seg > 0).to(real.dtype)
+        valid = (F.max_pool2d(src, 2 * d + 1, stride=1, padding=d) <= 0).to(real.dtype)
+        wide = (F.max_pool2d(src, 2 * (d + f) + 1, stride=1, padding=d + f) <= 0).to(real.dtype)
+        mean = gaussian_blur(real * valid, self.background)
+        mean = mean / gaussian_blur(valid, self.background).clamp(min=1e-3)
+        weight = gaussian_blur(wide, self.feather).clamp(0, 1) * valid
+        return (real - mean) * valid, weight
+
+    def real_sky(self, real: torch.Tensor, seg: torch.Tensor, fallback: torch.Tensor):
+        """The target's own sky noise for its fake (module docstring, source = sky): the sky field
+        rotated by 180 degrees; its holes filled from the field shifted by half the image along
+        rows, then columns; `fallback` (template noise) where all three are holes. Weights are on
+        the variances, so the blend keeps the sky variance. Never the field at its own position."""
+        field, weight = self.sky_field(real, seg)
+        h, w = field.shape[-2] // 2, field.shape[-1] // 2
+        copies = (
+            lambda x: torch.rot90(x, 2, (2, 3)),
+            lambda x: torch.roll(x, h, 2),
+            lambda x: torch.roll(x, w, 3),
+        )
+        noise = torch.zeros_like(field)
+        left = torch.ones_like(field)  # share of the variance not yet filled with real sky
+        for move in copies:
+            share = left * move(weight)
+            noise = noise + torch.sqrt(share) * move(field)
+            left = left - share
+        self.transplant_fraction = float(1 - left.mean())
+        return noise + torch.sqrt(left.clamp(min=0)) * fallback
+
+    def add_noise(self, s_log: torch.Tensor, sigma, real_log=None, seg=None) -> torch.Tensor:
+        """to_linear(s) + n, clipped below as the dataset clips HST, back in log space.
+
+        n is template noise at sigma; with source = sky or transplant and a target (real_log,
+        seg) it is the target's own sky noise instead (real_sky, transplant). photon_gain > 0 adds an
+        independent template-shaped term of variance photon_gain * max(clean, 0): the photon noise
+        of the predicted sources, which sky noise lacks. Differentiable with respect to s: the
+        noise never carries a gradient."""
+        linear = self.to_linear(s_log)
+        n = self.sample(s_log.shape, sigma).to(s_log.dtype)
+        if self.source == "transplant" and real_log is not None:
+            n = self.transplant(linear, self.to_linear(real_log), seg, n)
+        elif self.source == "sky" and real_log is not None:
+            n = self.real_sky(self.to_linear(real_log), seg, n)
+        if self.photon_gain > 0:
+            photon = self.sample(s_log.shape, 1.0).to(s_log.dtype)
+            n = n + photon * torch.sqrt(self.photon_gain * linear.detach().clamp(min=0))
+        return self.to_log(linear + n)

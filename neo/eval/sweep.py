@@ -73,8 +73,7 @@ from neo.eval import fine_structure, stack, stars  # noqa: E402
 from neo.eval.postprocess import HR_SIZE, center_crop, njy_per_px, to_physical  # noqa: E402
 from neo.eval.predict import pick_device  # noqa: E402
 from neo.eval.tracking import start_experiment  # noqa: E402
-from neo.models.patchgan import PatchGAN  # noqa: E402
-from neo.models.registry import check_generator, make_generator  # noqa: E402
+from neo.models.registry import check_generator, make_discriminator, make_generator  # noqa: E402
 from neo.models.vgg19_loss import VGGLoss  # noqa: E402
 from neo.noise import NoiseModel  # noqa: E402
 
@@ -234,7 +233,7 @@ def evaluate(
         c = crop(im["hsc_hr"][None, None].to(device))
 
         def judged(f, r=r, s=s):
-            return f if noise is None else noise.add_noise(f, noise.target_sigma(r, s))
+            return f if noise is None else noise.add_noise(f, noise.target_sigma(r, s), r, s)
 
         torch.manual_seed(seed + i)  # the same dropout masks for this image in every checkpoint
         fake = gen(lr)
@@ -533,7 +532,7 @@ def main(argv=None):
         n_stars = sum(im["n_stars"] for im in images)
         print(f"Gaia stars: {n_stars} in {with_stars} images; {left_out}")
     gen = make_generator(config).to(device)
-    disc = PatchGAN(2).to(device)
+    disc = make_discriminator(config).to(device)
     weights = eval(config["VGG_LOSS_WEIGHTS"]["vgg_loss_weights"])
     vgg = VGGLoss(device, weights=weights)
     # the run's cached template (or [NOISE] template) only: never measure one from local pairs
