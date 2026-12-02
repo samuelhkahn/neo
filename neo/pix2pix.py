@@ -63,14 +63,17 @@ class Pix2Pix:
                  lambda_adv=5, display_step=25,
                  pretrained_generator="", pretrained_discriminator="", generator=None,
                  consistency=None, noise=None, recon_pool=1, diagnostics=False,
-                 discriminator=None):
+                 discriminator=None, blank_sky=None):
 
         super().__init__()
 
+        if blank_sky is not None and noise is None:
+            raise ValueError("[BLANK_SKY] needs [NOISE]: the penalty is on the clean prediction")
         self.device = device
         self.display_step = display_step
         self.consistency = consistency
         self.noise = noise
+        self.blank_sky = blank_sky  # neo.blank.BlankSkyPenalty or None
         self.recon_pool = int(recon_pool)
         self.diagnostics = bool(diagnostics)
         self.last_disc = {}  # real / fake halves of the last discriminator loss (diagnostics)
@@ -221,6 +224,13 @@ class Pix2Pix:
             total_loss = total_loss + self.lr * (self.consistency.weight * flux_loss)
             extras["flux_loss"] = flux_loss.detach()
             extras["flux_ratio"] = flux_ratio
+        # [BLANK_SKY]: compact structure of the clean prediction where HST has no source
+        # (neo/blank.py), weighted like the terms above and added separately, as [CONSISTENCY]
+        if self.blank_sky is not None:
+            blank_loss, charged = self.blank_sky(fake_images, seg_map_real, self.noise, sigma)
+            total_loss = total_loss + self.lr * (self.blank_sky.weight * blank_loss)
+            extras["blank_loss"] = blank_loss.detach()
+            extras["blank_px"] = charged
 
         return total_loss, adversarial_loss, recon_loss, vgg_loss, segmap_loss, extras
 

@@ -24,6 +24,7 @@ from torchvision.transforms import CenterCrop
 from tqdm import tqdm
 
 from neo import checkpoint
+from neo.blank import BlankSkyPenalty
 from neo.consistency import ConsistencyLoss
 from neo.data import floors
 from neo.data.augment import dataset_classes, hsc_hr_8bit_mode
@@ -78,6 +79,8 @@ def extra_metrics(extras, val):
         "d_fake": f"Discriminator {val}Loss (fake half)",
         "logit_real": f"Discriminator {val}Mean Logit (real)",
         "logit_fake": f"Discriminator {val}Mean Logit (fake)",
+        "blank_loss": f"Blank Sky {val}Penalty",
+        "blank_px": f"Blank Sky {val}Pixels Charged (per image)",
     }
     return {names[key]: value.item() for key, value in extras.items()}
 
@@ -241,6 +244,14 @@ def main():
         experiment.log_parameter("noise_photon_gain", noise.photon_gain)
         experiment.log_parameter("noise_dilate", noise.dilate)
         experiment.log_parameter("noise_background", noise.background)
+    # [BLANK_SKY] weight > 0 charges compact structure of the clean prediction where HST has no
+    # source (neo/blank.py); it reads the clean image, so it needs [NOISE]
+    blank_sky = None
+    if BlankSkyPenalty.enabled(config):
+        if noise is None:
+            raise SystemExit("[BLANK_SKY] needs [NOISE] with add_noise = true")
+        blank_sky = BlankSkyPenalty.from_config(config)
+        experiment.log_parameters(blank_sky.parameters())
     # [RECON] pool = k: whole-image L1 on k x k block averages; [LOGGING] diagnostics = true: the
     # painted sky-noise fraction and the real / fake halves of the discriminator loss, per step
     recon_pool = config.getint("RECON", "pool", fallback=1)
@@ -264,6 +275,7 @@ def main():
         generator=None if (gen_name, norm) == ("neo", "batch") else make_generator(config),
         discriminator=None if norm == "batch" else make_discriminator(config),
         consistency=consistency, noise=noise, recon_pool=recon_pool, diagnostics=diagnostics,
+        blank_sky=blank_sky,
     )
     n_params = sum(p.numel() for p in pix2pix.gen.parameters())
     print(f"generator: {gen_name} ({n_params / 1e6:.1f} M parameters)")
@@ -285,13 +297,18 @@ def main():
                             "logit_real,logit_fake,sky_noise_fraction,noisy_sky_fraction\n")
     cur_step = 0
     latest = ckpt_dir / "latest.pt"
-    if args.resume:
-        path, state = checkpoint.load_latest(ckpt_dir, device)
-        if state is not None:
-            cur_step = load_checkpoint(state, pix2pix)
-            print(f"resumed from {path} at step {cur_step}")
+    # [CHECKPOINT] init_from = <a checkpoint of another run>: where this run starts while its own
+    # ckpt_dir holds no checkpoint. Weights, both optimizers and the step count are taken over, so
+    # a config that differs from that run's only in a loss term continues its training under the
+    # new loss; once this run has written its own latest.pt, --resume continues from that one.
+    init_from = os.path.expandvars(config.get("CHECKPOINT", "init_from", fallback="")).strip()
+    path, state, from_other_run = checkpoint.load_start(ckpt_dir, args.resume, init_from, device)
+    if state is not None:
+        cur_step = load_checkpoint(state, pix2pix)
+        print(f"resumed from {path} at step {cur_step}")
     experiment.log_parameter("start_step", cur_step)
-    if args.resume and state is not None:
+    experiment.log_parameter("init_from", str(path) if from_other_run else "")
+    if state is not None:
         # neo and neo_relu checkpoints have the same keys, so the strict load above accepts either:
         # stop before the first step if this one was written by another generator
         from neo.models.registry import check_generator

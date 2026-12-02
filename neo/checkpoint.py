@@ -52,3 +52,23 @@ def load_latest(ckpt_dir, map_location="cpu"):
         except Exception as exc:  # noqa: BLE001 - a truncated or corrupt file fails in many ways
             print(f"skipping unreadable checkpoint {path}: {type(exc).__name__}: {exc}")
     return None, None
+
+
+def load_start(ckpt_dir, resume: bool, init_from="", map_location="cpu"):
+    """(path, state, from_other_run): the checkpoint a training run starts from.
+
+    With `resume`, the newest readable checkpoint of ckpt_dir (load_latest). When that gives none
+    (or without `resume`) and `init_from` names a file, that file: a checkpoint of another run,
+    for a run that continues it under a changed loss ([CHECKPOINT] init_from). The run's own
+    checkpoints always come first, so a restarted job goes on from its own latest.pt, not from
+    the other run's again. (None, None, False) for a run that starts from scratch.
+    """
+    path = state = None
+    if resume:
+        path, state = load_latest(ckpt_dir, map_location)
+    if state is None and init_from:
+        path = Path(init_from)
+        if not path.is_file():
+            raise FileNotFoundError(f"[CHECKPOINT] init_from: {path} is not a file")
+        return path, torch.load(path, map_location=map_location, weights_only=True), True
+    return path, state, False
