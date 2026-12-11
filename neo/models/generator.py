@@ -72,7 +72,8 @@ class Pix2PixGenerator(nn.Module):
 
         Args:
             x: Low-resolution input tensor of shape (B, 1, 128, 128).
-            identity_map: If True, skip noise injection (used during inference).
+            identity_map: Unused. Kept so that calls written for the original
+                code, which had a noise layer that was never switched on, still work.
 
         Returns:
             Super-resolved output tensor of shape (B, 1, 768, 768).

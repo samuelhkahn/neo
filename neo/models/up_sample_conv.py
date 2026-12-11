@@ -6,7 +6,10 @@ import torch.nn as nn
 class UpSampleConv(nn.Module):
     """Transposed convolution block for spatial upsampling.
 
-    Applies ConvTranspose2d -> BatchNorm (optional) -> Dropout (optional) -> ReLU (optional).
+    Applies ConvTranspose2d -> BatchNorm (optional) -> Dropout (optional).
+    A ReLU module is created when ``activation`` is True, but ``forward`` does not
+    apply it. The published model was trained and evaluated this way, so applying
+    it would change the trained network's output.
     Optionally uses resize convolution (nearest-neighbor upsample + conv) instead
     of transposed convolution to reduce checkerboard artifacts.
 
@@ -17,7 +20,7 @@ class UpSampleConv(nn.Module):
         strides: Stride for upsampling (default: 2, doubles spatial dims).
         padding: Padding size (default: 1).
         output_padding: Additional output padding for ConvTranspose2d.
-        activation: Whether to apply ReLU activation.
+        activation: Whether to create the ReLU module (not applied in forward).
         batchnorm: Whether to apply batch normalization.
         dropout: Whether to apply 50% dropout (used in first decoder layers).
         resize_convolution: If True, use resize convolution instead of transposed conv.

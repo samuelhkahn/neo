@@ -135,7 +135,7 @@ Before training, you need to generate paired HSC/HST cutouts from the full mosai
    python neo/data/extract_sample.py
    ```
 
-   Before running, update the paths in `main()` to point to your HSC mosaic, HST mosaic, and overlap mask FITS files. The overlap mask can be generated with `get_hst_hsc_mask.py` (not included in this repo) using `reproject_interp` to project the HST footprint onto the HSC pixel grid.
+   Before running, update the paths in `main()` to point to your HSC mosaic, HST mosaic, and overlap mask FITS files. The overlap mask can be generated with `get_hst_hsc_mask.py` (in the repository root), which uses `reproject_interp` to project the HST footprint onto the HSC pixel grid.
 
 2. **Filter cutouts** (`neo/data/filter_samples.py`): Quality-filters the extracted samples by computing `log(sum of pixels)` on each HST cutout and keeping only those within a specified range (default: 2 < log(sum) < 7). This discards near-empty background cutouts and overly bright/saturated ones. Accepted pairs are copied to `filtered/` subdirectories.
 
@@ -171,6 +171,8 @@ Before training, you need to generate paired HSC/HST cutouts from the full mosai
    python train.py neo/configs/example.ini
    ```
 
+   With PyTorch 2.6 or later, set `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1` before training a new model. `torchlayers.build`, which sets up the new generator, reloads it with `torch.load`, and since PyTorch 2.6 `torch.load` refuses whole pickled modules by default.
+
 3. **Monitor training** on Comet ML. The following metrics are logged:
    - Generator / Discriminator loss (train + validation)
    - VGG perceptual loss
@@ -185,24 +187,41 @@ Checkpoints are saved to the `models/` directory at the interval specified by `s
 - `gen_pix2pixsr_<model_name>_checkpoint_<step>.pt` — Generator
 - `patchgan_pix2pixsr_<model_name>_checkpoint_<step>.pt` — Discriminator
 
-### Inference
+These files hold whole pickled modules. Load your own with `torch.load(path, weights_only=False)`, which PyTorch 2.6 and later require for them, and only load files you trust.
+
+### Inference with the trained model from the paper
+
+The generator used in the paper is archived with this release on Zenodo as `neo_generator_step500000_state_dict.pt` (training step 500,000; see [Citation](#citation)). It is a plain PyTorch `state_dict` for `neo.models.Pix2PixGenerator`:
 
 ```python
+import numpy as np
 import torch
-from neo.pix2pix import Pix2Pix
+from neo.models import Pix2PixGenerator
 
-device = 'cuda' if torch.cuda.is_available() else 'cpu'
-
-# Load trained generator
-generator = torch.load('models/gen_pix2pixsr_<model_name>_checkpoint_<step>.pt')
-generator.to(device)
-generator.eval()
-
-# Generate super-resolved image from HSC input
-# Input shape: (1, 1, 128, 128), Output shape: (1, 1, 768, 768)
+gen = Pix2PixGenerator(in_channels=1, out_channels=1)
 with torch.no_grad():
-    sr_image = generator(hsc_input.to(device), identity_map=True)
+    gen.eval()
+    gen(torch.zeros(1, 1, 128, 128), identity_map=True)  # torchlayers creates the sub-pixel convolutions on the first call
+state = torch.load("neo_generator_step500000_state_dict.pt", map_location="cpu", weights_only=True)
+gen.load_state_dict(state)
+gen.train()  # the paper's images were made in training mode (see the notes below)
+
+
+def super_resolve(hsc, a=1000.0):
+    """100x100 HSC i-band cutout -> 600x600 image at 0.028"/px, in the pixel units of the HST F814W training cutouts."""
+    x = np.clip(hsc, 0, np.percentile(hsc, 99.999))
+    x = np.log10(a * x + 1) / np.log10(a + 1) - 1        # DS9 log scaling, shifted down by 1
+    x = np.pad(x.astype(np.float32), 14, mode="reflect")  # 128x128 input
+    with torch.no_grad():
+        y = gen(torch.from_numpy(x)[None, None], identity_map=True)
+    y = y[0, 0, 84:684, 84:684].double().numpy()         # central 600x600 of the 768x768 output
+    return ((a + 1) ** (y + 1) - 1) / a                   # undo the scaling
 ```
+
+Notes:
+
+- **Training mode.** The paper's images were made with the generator in training mode, as in pix2pix. None of the original inference scripts switched it out of that mode, and rerunning it in training mode reproduces the paper's stored outputs. Batch normalisation then uses the statistics of the input batch (one cutout per batch for the cutout results, two windows per batch for the mosaics), and the dropout in the first three decoder blocks stays on. Two calls on the same cutout therefore differ slightly, by about 0.02 to 0.03 rms in the scaled units. In eval mode the generator uses its running batch-norm statistics, and its images differ from the paper's by two to three times as much.
+- **Decoder activation.** `UpSampleConv` creates a ReLU but does not apply it. The model was trained and used that way, and applying the ReLU moves the output far from the paper's images.
 
 ---
 
@@ -316,6 +335,17 @@ Core requirements:
 - **scikit-learn** — Min-max scaling
 - **opencv-python** — Image resizing utilities
 - **matplotlib** — Figure generation for logging
+- **reproject** — HST footprint on the HSC pixel grid (`get_hst_hsc_mask.py`)
+
+---
+
+## Citation
+
+If you use this code or the trained model, please cite the paper:
+
+> Kahn, S., Hausen, R., Bretonnière, H., Drakos, N. E., & Robertson, B. E. (2026). Neo: Photometric Super-Resolution for Improving Galaxy Morphological Measurements using Conditional Generative Adversarial Networks. *The Astrophysical Journal*, accepted.
+
+Release v1.0.0 of this repository and the trained generator are archived on Zenodo. The paper's Data Availability section gives the DOI.
 
 ---
 
